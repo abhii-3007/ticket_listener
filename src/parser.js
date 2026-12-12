@@ -174,11 +174,10 @@ export function parse(html, date, target = DEFAULT_TARGET) {
 // ==========================================
 // BRIDGE: Export for src/index.js compatibility
 // ==========================================
-export function checkTicketAvailability(html, targetUrl) {
-  // Extract date from URL (e.g., .../20261221) or default to Dec 21, 2026
-  const dateMatch = targetUrl.match(/\/(\d{8})/);
-  const date = dateMatch ? dateMatch[1] : '20261221'; 
-  
+// ==========================================
+// BRIDGE: Export for src/index.js compatibility
+// ==========================================
+export function checkTicketAvailability(html, date) {
   const result = parse(html, date, DEFAULT_TARGET);
   
   if (result.status === 'access-restricted') {
