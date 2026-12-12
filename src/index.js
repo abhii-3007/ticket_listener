@@ -153,14 +153,15 @@ async function monitor() {
   let attemptCount = 0;
   const MAX_BACKOFF_MS = 30 * 60 * 1000;
 
-  while (!isShuttingDown) {
+    while (!isShuttingDown) {
     try {
       attemptCount++;
       console.log(JSON.stringify({ level: 'info', event: 'check_cycle_started', attempt: attemptCount }));
 
       let availableShows = [];
+      let successfulChecks = 0;
 
-      // Loop through all 4 dates
+      // Loop through all dates
       for (const date of TARGET_DATES) {
         const currentUrl = `${BASE_URL}${date}`;
         console.log(JSON.stringify({ level: 'info', event: 'checking_date', date, url: currentUrl }));
@@ -169,18 +170,21 @@ async function monitor() {
 
         if (fetchResult.error === 'access-restricted') {
           console.log(JSON.stringify({ level: 'warn', event: 'access-restricted', date }));
-          // If one date is blocked, they all will be. Break and backoff.
+          // If Cloudflare blocks, it will block all. Break and backoff.
           const delay = Math.min(MAX_BACKOFF_MS, (1000 * 60) * Math.pow(2, Math.min(attemptCount, 5)) + Math.random() * 5000);
           await new Promise(r => setTimeout(r, delay));
-          continue; // Skip to next cycle
+          break; // Break the for-loop, go to next while iteration
         }
 
         if (fetchResult.error) {
-          console.error(JSON.stringify({ level: 'error', event: 'fetch_failed', date, error: fetchResult.error, message: fetchResult.message }));
-          await new Promise(r => setTimeout(r, 60000));
-          continue;
+          // Single date failure (e.g., HTTP 500 because no shows are scheduled yet). 
+          // Log it, but DO NOT delay or break. Just skip to the next date.
+          console.log(JSON.stringify({ level: 'warn', event: 'date_unavailable_or_error', date, error: fetchResult.error, message: fetchResult.message }));
+          continue; 
         }
 
+        successfulChecks++;
+        
         // Parse the HTML for this specific date
         const parseResult = checkTicketAvailability(fetchResult.body, date);
         
@@ -207,10 +211,15 @@ async function monitor() {
         
         await sendStatusUpdate('tickets_found', `New tickets found on ${newAvailableDates.length} date(s)`);
       } else {
-        await sendStatusUpdate('no_tickets', `Checked ${TARGET_DATES.length} dates. No new confirmed shows.`);
+        // ALWAYS send a status update at the end of the cycle
+        const statusMsg = successfulChecks === 0 
+          ? `All dates failed to load. Check ScraperAPI credits or if dates are valid.` 
+          : `Checked ${successfulChecks}/${TARGET_DATES.length} dates. No new confirmed shows.`;
+          
+        await sendStatusUpdate('no_tickets', statusMsg);
       }
 
-      attemptCount = 0; // Reset backoff on successful cycle
+      attemptCount = 0; // Reset backoff on successful cycle completion
       await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));  
 
     } catch (err) {
