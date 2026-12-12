@@ -1,10 +1,11 @@
 import 'dotenv/config';
-import { writeFile, readFile, rename } from 'fs/promises';
-import { writeFileSync, renameSync } from 'fs';
+import { writeFile, readFile, rename, mkdir } from 'fs/promises';
+import { writeFileSync, renameSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
+import http from 'http';
 import { fetchPage } from './fetcher.js';
-import { checkTicketAvailability } from './parser.js'; // Import the parser
+import { checkTicketAvailability } from './parser.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const STATE_PATH = join(__dirname, '../data/state.json');
@@ -12,10 +13,10 @@ const TARGET_URL = process.env.TARGET_URL || 'https://in.bookmyshow.com/bengalur
 const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const DRY_RUN = process.argv.includes('--dry-run');
-const POLL_INTERVAL_MS = parseInt(process.env.POLL_INTERVAL_MS || '1800000', 10); // 30 mins default
-const SEND_STATUS_UPDATES = process.env.SEND_STATUS_UPDATES !== 'false'; // Default true
+const POLL_INTERVAL_MS = parseInt(process.env.POLL_INTERVAL_MS || '1800000', 10);
+const SEND_STATUS_UPDATES = process.env.SEND_STATUS_UPDATES !== 'false';
 
-// --- STATE MANAGEMENT (Atomic Writes) ---
+// --- STATE MANAGEMENT (Bulletproof Atomic Writes) ---
 let state = {};
 
 async function loadState() {
@@ -23,17 +24,23 @@ async function loadState() {
     const data = await readFile(STATE_PATH, 'utf8');
     state = JSON.parse(data);
   } catch (err) {
-    state = {}; // Initialize empty if missing
+    state = {};
   }
 }
 
 async function saveState(newState) {
+  const dir = dirname(STATE_PATH);
+  await mkdir(dir, { recursive: true }); // Auto-create 'data' folder if missing
+  
   const tempPath = STATE_PATH + '.tmp';
   await writeFile(tempPath, JSON.stringify(newState, null, 2), 'utf8');
   await rename(tempPath, STATE_PATH);
 }
 
 function saveStateSync(newState) {
+  const dir = dirname(STATE_PATH);
+  mkdirSync(dir, { recursive: true }); // Auto-create 'data' folder if missing
+  
   const tempPath = STATE_PATH + '.tmp';
   writeFileSync(tempPath, JSON.stringify(newState, null, 2), 'utf8');
   renameSync(tempPath, STATE_PATH);
@@ -42,13 +49,13 @@ function saveStateSync(newState) {
 // --- TELEGRAM ALERTING ---
 async function sendTelegramAlert(message) {
   if (DRY_RUN || !TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) {
-    console.log(JSON.stringify({ level: 'info', event: 'telegram_dry_run', message }));
+    console.log(JSON.stringify({ level: 'info', event: 'telegram_dry_run' }));
     return;
   }
   try {
     const url = `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000); // 5s timeout for Telegram API
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
     
     const response = await fetch(url, {
       method: 'POST',
@@ -65,7 +72,7 @@ async function sendTelegramAlert(message) {
   }
 }
 
-// --- STATUS UPDATE (Sends message after every check) ---
+// --- STATUS UPDATE ---
 async function sendStatusUpdate(status, details = '') {
   if (!SEND_STATUS_UPDATES || !TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) return;
   
@@ -105,18 +112,19 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 process.on('uncaughtException', (err) => {
-  console.error(JSON.stringify({ level: 'fatal', event: 'uncaught_exception', message: err.message, stack: err.stack }));
-  saveStateSync(state); // Sync fallback to preserve state before crash
+  console.error(JSON.stringify({ level: 'fatal', event: 'uncaught_exception', message: err.message }));
+  saveStateSync(state);
   process.exit(1);
 });
 
-process.on('unhandledRejection', (reason, promise) => {
+process.on('unhandledRejection', (reason) => {
   console.error(JSON.stringify({ level: 'fatal', event: 'unhandled_rejection', reason: String(reason) }));
   saveStateSync(state);
   process.exit(1);
 });
 
-// --- KEEP-ALIVE HEARTBEAT ---
+// --- KEEP-ALIVE HEARTBEAT & SERVER ---
+// Prevents host-level idle timeouts
 setInterval(() => {
   if (!isShuttingDown) {
     console.log(JSON.stringify({ 
@@ -127,7 +135,16 @@ setInterval(() => {
       status: 'monitoring' 
     }));
   }
-}, 5 * 60 * 1000); // Every 5 minutes
+}, 5 * 60 * 1000);
+
+const KEEP_ALIVE_PORT = process.env.PORT || 3000;
+const keepAliveServer = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('Doomsday Ticket Tracker is alive and monitoring.');
+});
+keepAliveServer.listen(KEEP_ALIVE_PORT, () => {
+  console.log(JSON.stringify({ level: 'info', event: 'keep_alive_server_started', port: KEEP_ALIVE_PORT }));
+});
 
 // --- MAIN MONITORING LOOP ---
 async function monitor() {
@@ -141,7 +158,7 @@ async function monitor() {
   }));
 
   let attemptCount = 0;
-  const MAX_BACKOFF_MS = 30 * 60 * 1000; // 30 minutes
+  const MAX_BACKOFF_MS = 30 * 60 * 1000;
 
   while (!isShuttingDown) {
     try {
@@ -155,8 +172,7 @@ async function monitor() {
         const alertKey = `403_alert_${today}`;
         
         if (!state[alertKey]) {
-          const msg = `⚠️ *Access Restricted (403)*\n\nBookMyShow's Cloudflare is blocking the hosting provider's datacenter IP.\n\nAction: Check manually or use BMS "Notify Me". Tracker is in exponential backoff.`;
-          await sendTelegramAlert(msg);
+          await sendTelegramAlert(`⚠️ *Access Restricted (403)*\n\nBookMyShow's Cloudflare is blocking the IP. Tracker is in exponential backoff.`);
           state[alertKey] = true;
           await saveState(state);
         }
@@ -169,7 +185,11 @@ async function monitor() {
 
       if (fetchResult.error) {
         console.error(JSON.stringify({ level: 'error', event: 'fetch_failed', error: fetchResult.error, message: fetchResult.message }));
-        await new Promise(r => setTimeout(r, 60000)); // 1 min backoff on generic errors
+        // Specific advice for 500 errors
+        if (fetchResult.message.includes('500')) {
+           console.log(JSON.stringify({ level: 'warn', event: 'scraperapi_500_hint', message: 'Check if TARGET_URL is a real, valid BookMyShow link and if ScraperAPI key has credits.' }));
+        }
+        await new Promise(r => setTimeout(r, 60000)); // 1 min backoff
         continue;
       }
 
@@ -178,33 +198,23 @@ async function monitor() {
 
       if (parseResult.available) {
         const alertKey = 'tickets_found_alert';
-        
-        // Send urgent alert only once
         if (!state[alertKey]) {
-          const msg = `🎟️ *TICKETS FOUND!* \n\nMovie: Avengers: Doomsday\nCinema: AMB Cinemas Kapali (ACKB)\nDetails: ${parseResult.details}\n\n🔗 Check now: ${TARGET_URL}`;
-          await sendTelegramAlert(msg);
-          
+          await sendTelegramAlert(`🎟️ *TICKETS FOUND!* \n\nMovie: Avengers: Doomsday\nCinema: AMB Cinemas Kapali (ACKB)\nDetails: ${parseResult.details}\n\n🔗 Check now: ${TARGET_URL}`);
           state[alertKey] = true;
           await saveState(state);
           console.log(JSON.stringify({ level: 'info', event: 'alert_sent', reason: parseResult.reason }));
         }
-        
-        // Send status update
         await sendStatusUpdate('tickets_found', parseResult.details);
-        
       } else {
-        // Send status update for "no tickets"
         await sendStatusUpdate('no_tickets', parseResult.reason);
       }
 
-      attemptCount = 0; // Reset backoff on successful check
-      
-      // Wait for the next poll interval
+      attemptCount = 0;
       await new Promise(r => setTimeout(r, POLL_INTERVAL_MS));  
 
     } catch (err) {
-      console.error(JSON.stringify({ level: 'error', event: 'loop_crash', message: err.message, stack: err.stack }));
-      await new Promise(r => setTimeout(r, 30000)); // 30s backoff before retrying loop
+      console.error(JSON.stringify({ level: 'error', event: 'loop_crash', message: err.message }));
+      await new Promise(r => setTimeout(r, 30000));
     }
   }
 }
